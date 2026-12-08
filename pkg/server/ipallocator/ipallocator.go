@@ -43,12 +43,47 @@ func NewIPAllocator(subnetCIDR string) (*IPAllocator, error) {
 	// The first one will be reserved as the gateway. Start from x.x.x.2.
 	ip := incrementIP(subnet.IP)
 
-	// Generate all available IPs in the subnet
+	// Generate all available IPs in the subnet. The broadcast address is
+	// reserved too: handing it to a guest breaks broadcast traffic.
+	broadcast := broadcastIP(subnet)
 	for ip := incrementIP(ip); subnet.Contains(ip); ip = incrementIP(ip) {
+		if broadcast != nil && ip.Equal(broadcast) {
+			continue
+		}
 		allocator.available = append(allocator.available, copyIP(ip))
 	}
 
 	return allocator, nil
+}
+
+// broadcastIP returns the IPv4 broadcast address of subnet, or nil for
+// IPv6 subnets, which have no broadcast address.
+func broadcastIP(subnet *net.IPNet) net.IP {
+	ip4 := subnet.IP.To4()
+	if ip4 == nil {
+		return nil
+	}
+
+	mask := subnet.Mask
+	if len(mask) == net.IPv6len {
+		mask = mask[12:]
+	}
+
+	broadcast := copyIP(ip4)
+	for i := range broadcast {
+		broadcast[i] |= ^mask[i]
+	}
+	return broadcast
+}
+
+func (a *IPAllocator) isReserved(ip net.IP) bool {
+	if ip.Equal(a.subnet.IP) || ip.Equal(incrementIP(a.subnet.IP)) {
+		return true
+	}
+	if broadcast := broadcastIP(a.subnet); broadcast != nil && ip.Equal(broadcast) {
+		return true
+	}
+	return false
 }
 
 func (a *IPAllocator) AllocateIP() (*net.IPNet, error) {
@@ -76,6 +111,16 @@ func (a *IPAllocator) FreeIP(ip net.IP) error {
 		return fmt.Errorf("IP %v is not in the subnet", ip)
 	}
 
+	if a.isReserved(ip) {
+		return fmt.Errorf("IP %v is reserved and cannot be freed", ip)
+	}
+
+	for _, availIP := range a.available {
+		if availIP.Equal(ip) {
+			return fmt.Errorf("IP %v is already in the available pool", ip)
+		}
+	}
+
 	a.available = append(a.available, copyIP(ip))
 	return nil
 }
@@ -94,8 +139,9 @@ func (a *IPAllocator) ClaimIP(ip net.IP) error {
 		if availIP.Equal(ip) {
 			// Remove this IP from available pool
 			a.available = append(a.available[:i], a.available[i+1:]...)
-			break
+			return nil
 		}
 	}
-	return nil
+
+	return fmt.Errorf("IP %v is not available: already allocated or reserved", ip)
 }
